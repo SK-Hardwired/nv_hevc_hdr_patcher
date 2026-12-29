@@ -7,11 +7,23 @@ import argparse
 
 ### CMD arguments parsing
 
-parser = argparse.ArgumentParser(description='Creates new HEVC raw stream with HDR10 metadata.',)
+parser = argparse.ArgumentParser(description='Creates new HEVC raw stream with HDR10 metadata.',
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+    epilog='Examples (nvhsp.exe accepts the same parameters):\n'
+           '  nvhsp.py infile.h265 -colorprim bt2020 -transfer smpte-st-2084 -colormatrix bt2020nc '
+           '-chromaloc 2 -full_range tv -maxcll 1000,300 outfile.h265\n'
+           '  nvhsp.py infile.h265 -colorprim bt2020 -transfer smpte-st-2084 -colormatrix bt2020nc '
+           '-chromaloc 2 -maxcll 1000,300 '
+           '-masterdisplay G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1) outfile.h265\n'
+           '\n'
+           'Getting a raw HEVC stream from NVENC-encoded video, if already muxed:\n'
+           '  ffmpeg -i infile.mp4 -c:v copy -an outfile.h265\n'
+           '\n'
+           'Python script prerequisites: python 3.5-3.6 and the bitstring module (pip install bitstring).')
 parser.add_argument('infile',help='First file or filepath should be the source')
 parser.add_argument('outfile',help='Second file or filepath should be the destination file')
 parser.add_argument('-colorprim',help='Color primaries. Default: undef',choices=['undef', 'bt709', 'bt470m', 'bt470bg', 'smpte170m','smpte240m', 'film', 'bt2020','smpte-st-428'], default='undef')
-parser.add_argument('-transfer',help='Transfer characteristics. Default: umdef',choices=['undef','bt709', 'bt470m', 'bt470bg', 'smpte170m','smpte240m', 'linear', 'log100', 'log316', 'iec61966-2-4', 'bt1361e', 'iec61966-2-1','bt2020-10','bt2020-12', 'smpte-st-2084', 'smpte-st-428', 'arib-std-b67'],default='undef')
+parser.add_argument('-transfer',help='Transfer characteristics. Default: undef',choices=['undef','bt709', 'bt470m', 'bt470bg', 'smpte170m','smpte240m', 'linear', 'log100', 'log316', 'iec61966-2-4', 'bt1361e', 'iec61966-2-1','bt2020-10','bt2020-12', 'smpte-st-2084', 'smpte-st-428', 'arib-std-b67'],default='undef')
 parser.add_argument('-colormatrix',help='Color matrix. Default: undef',choices=['undef','bt709','fcc','bt470bg','smpte170m','smpte240m','GBR','YCgCo','bt2020nc','bt2020c'],default='undef')
 parser.add_argument('-chromaloc',help='Chroma bit sample location. Default: 0',choices= range(6),type=int,default=0)
 parser.add_argument('-maxcll',help='MaxCLL and MaxFall in nits. Syntax: "1000,300".',type=str)
