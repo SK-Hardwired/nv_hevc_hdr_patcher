@@ -1,684 +1,732 @@
-import sys
-import os
-import re
-from bitstring import BitArray, BitStream, pack, Bits
+#!/usr/bin/env python3
+# NVHSP - NVENC HEVC Stream Patcher
+# Add or alter HDR10 metadata (VUI colour description and SEI: Mastering Display
+# Colour Volume + Content Light Level) in raw HEVC (H.265) Annex B streams
+# without re-encoding.
+#
+# Originally based on figgis's h265 parser script
+# (https://gist.github.com/figgis/fd509a02d4b1aa89f6ef)
+# Reimplemented for Python 3 using only the standard library (2026).
+#
+# License: Unlicense (public domain), see LICENSE.
 
 import argparse
+import os
+import re
+import sys
+import tempfile
 
-### CMD arguments parsing
+# ---------------------------------------------------------------------------
+# HEVC enumerations (Tables E-2, E-3, E-4, E-5)
+# ---------------------------------------------------------------------------
+# NOTE: 'reserved' entries are kept for index/value correspondence.
+PRIM_LIST = ['reserved', 'bt709', 'undef', 'reserved', 'bt470m', 'bt470bg',
+             'smpte170m', 'smpte240m', 'film', 'bt2020', 'smpte-st-428']
+TRC_LIST = ['reserved', 'bt709', 'undef', 'reserved', 'bt470m', 'bt470bg',
+            'smpte170m', 'smpte240m', 'linear', 'log100', 'log316', 'iec61966-2-4',
+            'bt1361e', 'iec61966-2-1', 'bt2020-10', 'bt2020-12', 'smpte-st-2084',
+            'smpte-st-428', 'arib-std-b67']
+MTX_LIST = ['GBR', 'bt709', 'undef', 'reserved', 'fcc', 'bt470bg', 'smpte170m',
+            'smpte240m', 'YCgCo', 'bt2020nc', 'bt2020c']
+VID_FMT_LIST = ['component', 'pal', 'ntsc', 'secam', 'mac', 'unspec']
+RANGE_LIST = ['tv', 'full']
 
-parser = argparse.ArgumentParser(description='Creates new HEVC raw stream with HDR10 metadata.',)
-parser.add_argument('infile',help='First file or filepath should be the source')
-parser.add_argument('outfile',help='Second file or filepath should be the destination file')
-parser.add_argument('-colorprim',help='Color primaries. Default: undef',choices=['undef', 'bt709', 'bt470m', 'bt470bg', 'smpte170m','smpte240m', 'film', 'bt2020','smpte-st-428'], default='undef')
-parser.add_argument('-transfer',help='Transfer characteristics. Default: umdef',choices=['undef','bt709', 'bt470m', 'bt470bg', 'smpte170m','smpte240m', 'linear', 'log100', 'log316', 'iec61966-2-4', 'bt1361e', 'iec61966-2-1','bt2020-10','bt2020-12', 'smpte-st-2084', 'smpte-st-428', 'arib-std-b67'],default='undef')
-parser.add_argument('-colormatrix',help='Color matrix. Default: undef',choices=['undef','bt709','fcc','bt470bg','smpte170m','smpte240m','GBR','YCgCo','bt2020nc','bt2020c'],default='undef')
-parser.add_argument('-chromaloc',help='Chroma bit sample location. Default: 0',choices= range(6),type=int,default=0)
-parser.add_argument('-maxcll',help='MaxCLL and MaxFall in nits. Syntax: "1000,300".',type=str)
-parser.add_argument('-videoformat',help='Optional: specify the videoformat. Default: unspecified',choices=['component','pal','ntsc','secam','mac','unspec'],default='unspec')
-parser.add_argument('-full_range',help='Full or TV range. Default: tv',choices=['tv','full'],default='tv')
-parser.add_argument('-masterdisplay',type=str,help='Mastering display data. For example: "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)" Default: None')
-args = parser.parse_args()
+NAL_VPS = 32
+NAL_SPS = 33
+NAL_PPS = 34
+NAL_SEI_PREFIX = 39
+NAL_SEI_SUFFIX = 40
 
-
-# Create the list, from where we will take corresponding value to input param
-prim_list = ['reserved','bt709','undef','reserved', 'bt470m', 'bt470bg', 'smpte170m','smpte240m', 'film', 'bt2020','smpte-st-428']
-trc_list = ['reserved','bt709','undef','reserved', 'bt470m', 'bt470bg', 'smpte170m','smpte240m', 'linear', 'log100', 'log316', 'iec61966-2-4', 'bt1361e', 'iec61966-2-1','bt2020-10','bt2020-12', 'smpte-st-2084', 'smpte-st-428', 'arib-std-b67']
-mtx_list = ['GBR','bt709','undef','reserved','fcc','bt470bg','smpte170m','smpte240m','YCgCo','bt2020nc','bt2020c']
-vid_fmt_list = ['component','pal','ntsc','secam','mac','unspec']
-range_list = ['tv','full']
-
-### set values from cmd to variables ###
-maxcll = args.maxcll                             #MaxCLL parameter to be written into SEI
-primaries = prim_list.index(args.colorprim)                            #Primaries to be put into VUI section. Default = 9 (bt2020)
-trc = trc_list.index(args.transfer)                                 #Transfer function describing curve. Default = 16 (SMPTE ST2084 curve)
-matrix = mtx_list.index(args.colormatrix)                               #Color matrix. Default = 9 (bt2020nc)
-chroma_bit = args.chromaloc                           #Chroma bit location = 2 (as required by UHD BD specs)
-video_fmt = vid_fmt_list.index(args.videoformat)                            #Video format (COMPONENT,PAL, NTSC, e.t.c.) Default = 5 (Unspecified)
-full_range = range_list.index(args.full_range)
-md_arg_str = args.masterdisplay
+SEI_MASTERING_DISPLAY = 137
+SEI_CONTENT_LIGHT_LEVEL = 144
 
 
-chunk = 8388608
-progr = 0
-### END OF PUT SETTINGS SECTION ###
+# ---------------------------------------------------------------------------
+# Bit helpers
+# ---------------------------------------------------------------------------
+class BitReader(object):
+    """Simple MSB-first bit reader over a bit string ('0101...')."""
+
+    def __init__(self, bits):
+        self.bits = bits
+        self.pos = 0
+
+    def u(self, n):
+        if self.pos + n > len(self.bits):
+            raise ValueError('unexpected end of SPS (bit %d, need %d)' % (self.pos, n))
+        v = int(self.bits[self.pos:self.pos + n], 2)
+        self.pos += n
+        return v
+
+    def ue(self):
+        zeros = 0
+        while self.u(1) == 0:
+            zeros += 1
+            if zeros > 32:
+                raise ValueError('invalid exp-golomb code at bit %d' % self.pos)
+        if zeros == 0:
+            return 0
+        return (1 << zeros) - 1 + self.u(zeros)
+
+    def se(self):
+        v = self.ue()
+        return (v + 1) // 2 if v & 1 else -(v // 2)
 
 
-class profile_tier_level(object):
-    def __init__(self, t, maxNumSubLayersMinus1):
-        """
-        Interpret next bits in BitString s as an profile_tier_level
-        7.3.3 Profile, tier and level syntax
-        """
-
-        self.general_profile_space = t.read('uint:2')
-        self.general_tier_flag = t.read('uint:1')
-        self.general_profile_idc = t.read('uint:5')
-        self.general_profile_compatibility_flag = [t.read('uint:1') for _ in range(32)]
-        self.general_progressive_source_flag = t.read('uint:1')
-        self.general_interlaced_source_flag = t.read('uint:1')
-        self.general_non_packed_constraint_flag = t.read('uint:1')
-        self.general_frame_only_constraint_flag = t.read('uint:1')
-        self.general_reserved_zero_44bits = t.read('uint:44')
-        self.general_level_idc = t.read('uint:8')
-        self.sub_layer_profile_present_flag = []
-        self.sub_layer_level_present_flag = []
-  ##      print (maxNumSubLayersMinus1)
-        for i in range(maxNumSubLayersMinus1):
-            self.sub_layer_profile_present_flag.append(t.read('uint:1'))
-            self.sub_layer_level_present_flag.append(t.read('uint:1'))
-
-    def show(self):
-        print
-        print ('Profile Tier Level')
-        print ('\t','==================')
-        print ('\t','general_profile_space', self.general_profile_space)
-        print ('\t','general_tier_flag', self.general_tier_flag)
-        print ('\t','general_profile_idc', self.general_profile_idc)
-        for i in range(32):
-            print ("{}{}[{:2d}] {}".format('\t', 'general_profile_compatibility_flag', i, self.general_profile_compatibility_flag[i]))
-        print ('\t','general_progressive_source_flag', self.general_progressive_source_flag)
-        print ('\t','general_interlaced_source_flag', self.general_interlaced_source_flag)
-        print ('\t','general_non_packed_constraint_flag', self.general_non_packed_constraint_flag)
-        print ('\t','general_frame_only_constraint_flag', self.general_frame_only_constraint_flag)
-        print ('\t','general_reserved_zero_44bits', self.general_reserved_zero_44bits)
-        if self.general_reserved_zero_44bits:
-            print ('\t',"{0:b}".format(self.general_reserved_zero_44bits))
-        print ('\t','general_level_idc', self.general_level_idc)
-        print ('\t','sub_layer_profile_present_flag', self.sub_layer_profile_present_flag)
-        print ('\t','sub_layer_level_present_flag', self.sub_layer_level_present_flag)
-                     
-class rbsp_trailing_bits(object):
-    def __init__ (self,t,NumBytesInRbsp):
-        self.rbsp_stop_one_bit = t.read ('uint:1')
-        while t.pos < NumBytesInRbsp :
-            self.rbsp_alignment_zero_bit = t.read ('uint:1')
-        
-        
-
-class vui_parameters(object):
-    def __init__ (self,t):
-        self.aspect_ratio_info_present_flag = t.read ('uint:1')
-        if self.aspect_ratio_info_present_flag :
-            self.aspect_ratio_idc = t.read ('uint:8')
-            if self.aspect_ratio_idc == 255 :
-                self.sar_width = t.read ('uint:16')
-                self.sar_height = t.read ('uint:16')
-        self.overscan_info_present_flag = t.read ('uint:1')
-        if self.overscan_info_present_flag :
-            self.overscan_appropriate_flag = t.read ('uint:1')
-        self.video_signal_type_present_flag = t.read ('uint:1')
-        if self.video_signal_type_present_flag :
-            self.video_format = t.read ('uint:3')
-            self.video_full_range_flag = t.read ('uint:1')
-            self.colour_description_present_flag = t.read ('uint:1')
-            if self.colour_description_present_flag :
-                self.colour_primaries = t.read ('uint:8')
-                self.transfer_characteristics = t.read ('uint:8')
-                self.matrix_coeffs = t.read ('uint:8')
-
-        if self.video_signal_type_present_flag == 0 :
-            self.video_signal_type_present_flag = 1 
-            self.video_format = video_fmt
-            self.video_full_range_flag = full_range
-            self.colour_description_present_flag = 1
-            self.colour_primaries = primaries
-            self.transfer_characteristics = trc
-            self.matrix_coeffs = matrix
+def bits_from_bytes(data):
+    return ''.join('{:08b}'.format(b) for b in data)
 
 
-        self.chroma_loc_info_present_flag = t.read ('uint:1')
-        if self.chroma_loc_info_present_flag :
-            self.chroma_sample_loc_type_top_field = t.read ('ue')
-            self.chroma_sample_loc_type_bottom_field = t.read ('ue')
-### Change Chroma Sample Loc
-        if self.chroma_loc_info_present_flag == 0 :
-            self.chroma_loc_info_present_flag = 1
-            self.chroma_sample_loc_type_top_field = chroma_bit
-            self.chroma_sample_loc_type_bottom_field = chroma_bit
-        
-        self.neutral_chroma_indication_flag = t.read ('uint:1')
-        self.field_seq_flag = t.read ('uint:1')
-        self.frame_field_info_present_flag = t.read ('uint:1')
-        self.default_display_window_flag = t.read ('uint:1')
-        if self.default_display_window_flag :
-            self.def_disp_win_left_offset = t.read ('ue')
-            self.def_disp_win_right_offset = t.read ('ue')
-            self.def_disp_win_top_offset = t.read ('ue')
-            self.def_disp_win_bottom_offset = t.read ('ue')
-        
-        self.vui_timing_info_present_flag = t.read ('uint:1')
-        if self.vui_timing_info_present_flag :
-            self.vui_num_units_in_tick = t.read ('uint:32')
-            self.vui_time_scale = t.read ('uint:32')
-            self.vui_poc_proportional_to_timing_flag = t.read ('uint:1')
-            if self.vui_poc_proportional_to_timing_flag  :
-                self.vui_num_ticks_poc_diff_one_minus1 = t.read ('ue')
-            self.vui_hrd_parameters_present_flag = t.read ('uint:1')
-        """   
-            if( vui_hrd_parameters_present_flag )
-            hrd_parameters( 1, sps_max_sub_layers_minus1 )
-        """
-            
-        self.bitstream_restriction_flag = t.read ('uint:1')
-        if self. bitstream_restriction_flag :
-            self.tiles_fixed_structure_flag = t.read ('uint:1')
-            self.motion_vectors_over_pic_boundaries_flag = t.read ('uint:1')
-            self.restricted_ref_pic_lists_flag = t.read ('uint:1')
-            self.min_spatial_segmentation_idc = t.read ('ue')
-            self.max_bytes_per_pic_denom = t.read ('ue')
-            self.max_bits_per_min_cu_denom  = t.read ('ue')
-            self.log2_max_mv_length_horizontal = t.read ('ue')
-            self.log2_max_mv_length_vertical = t.read ('ue')
-        
+def bytes_from_bits(bits):
+    if len(bits) % 8:
+        bits = bits + '0' * (8 - len(bits) % 8)
+    return bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
 
-   
 
-    def show (self):
-        print
-        print ('====VUI Block=====')
-        print ('aspect_ratio_info_present_flag',self.aspect_ratio_info_present_flag)
-        if self.aspect_ratio_info_present_flag :
-            print ('aspect_ratio_idc', self.aspect_ratio_idc)
-            if self.aspect_ratio_idc == 255 :
-                print ('sar_width', self.sar_width)
-                print ('sar_height',self.sar_height)
-    
+def ebsp_to_rbsp(data):
+    """Remove emulation prevention bytes (00 00 03 -> 00 00)."""
+    out = bytearray()
+    zeros = 0
+    for b in data:
+        if zeros >= 2 and b == 3:
+            zeros = 0
+            continue
+        out.append(b)
+        zeros = zeros + 1 if b == 0 else 0
+    return bytes(out)
 
-        print ('overscan_info_present_flag',self.overscan_info_present_flag)
-        if self.overscan_info_present_flag :
-            print ('overscan_appropriate_flag',self.overscan_appropriate_flag)
-        print ('video_signal_type_present_flag',self.video_signal_type_present_flag)
-        if self.video_signal_type_present_flag :
-            print ('video_format', self.video_format)
-            print ('video_full_range_flag',self.video_full_range_flag)
-            print ('colour_description_present_flag',self.colour_description_present_flag)
-            if self.colour_description_present_flag :
-                print ('colour_primaries',self.colour_primaries)
-                print ('transfer_characteristics',self.transfer_characteristics)
-                print ('matrix_coeffs',self.matrix_coeffs)
-        print ('chroma_loc_info_present_flag',self.chroma_loc_info_present_flag)
-        if self.chroma_loc_info_present_flag :
-            print ('chroma_sample_loc_type_top_field',self.chroma_sample_loc_type_top_field)
-            print ('chroma_sample_loc_type_bottom_field',self.chroma_sample_loc_type_bottom_field)
-        print ('neutral_chroma_indication_flag',self.neutral_chroma_indication_flag)
-        print ('field_seq_flag',self.field_seq_flag)
-        print ('frame_field_info_present_flag',self.frame_field_info_present_flag)
-        print ('default_display_window_flag',self.default_display_window_flag)
-        if self.default_display_window_flag :
-            print ('def_disp_win_left_offset', self.def_disp_win_left_offset)
-            print ('def_disp_win_right_offset', self.def_disp_win_right_offset)
-            print ('def_disp_win_top_offset', self.def_disp_win_top_offset)
-            print ('def_disp_win_bottom_offset', self.def_disp_win_bottom_offset)
-        print ('vui_timing_info_present_flag', self.vui_timing_info_present_flag)
-        if self.vui_timing_info_present_flag :
-            print ('vui_num_units_in_tick', self.vui_num_units_in_tick)
-            print ('vui_time_scale', self.vui_time_scale)
-            print ('vui_poc_proportional_to_timing_flag', self.vui_poc_proportional_to_timing_flag)
-            if self.vui_poc_proportional_to_timing_flag :
-                print ('vui_num_ticks_poc_diff_one_minus1',self.vui_num_ticks_poc_diff_one_minus1)
-            print ('vui_hrd_parameters_present_flag',self.vui_hrd_parameters_present_flag)
-        
-        print ('bitstream_restriction_flag',self.bitstream_restriction_flag)
-        if self. bitstream_restriction_flag :
-            print ('tiles_fixed_structure_flag',self.tiles_fixed_structure_flag)
-            print ('motion_vectors_over_pic_boundaries_flag',self.motion_vectors_over_pic_boundaries_flag)
-            print ('restricted_ref_pic_lists_flag',self.restricted_ref_pic_lists_flag)
-            print ('min_spatial_segmentation_idc',self.min_spatial_segmentation_idc)
-            print ('max_bytes_per_pic_denom',self.max_bytes_per_pic_denom)
-            print ('max_bits_per_min_cu_denom', self.max_bits_per_min_cu_denom)
-            print ('log2_max_mv_length_horizontal',self.log2_max_mv_length_horizontal)
-            print ('log2_max_mv_length_vertical',self.log2_max_mv_length_vertical)
 
-    
+def rbsp_to_ebsp(data):
+    """Insert emulation prevention bytes."""
+    out = bytearray()
+    zeros = 0
+    for b in data:
+        if zeros >= 2 and b <= 3:
+            out.append(3)
+            zeros = 0
+        out.append(b)
+        zeros = zeros + 1 if b == 0 else 0
+    return bytes(out)
 
-### MAIN CODE ###
 
-def main():
+def ue_bits(v):
+    v += 1
+    n = v.bit_length() - 1
+    return '0' * n + '{:0{}b}'.format(v, n + 1)
+
+
+def fix_rbsp_trailing(bits):
+    """Rebuild rbsp_trailing_bits after a bit splice (stop bit must stay the last '1')."""
+    stop = bits.rfind('1')
+    if stop < 0:
+        raise ValueError('broken RBSP (no stop bit)')
+    body = bits[:stop]
+    zeros = (8 - ((len(body) + 1) % 8)) % 8
+    return body + '1' + '0' * zeros
+
+
+# ---------------------------------------------------------------------------
+# Annex B NAL unit iterator
+# ---------------------------------------------------------------------------
+START_CODE = b'\x00\x00\x01'
+
+
+def iter_nals(fp, chunk_size=1 << 20):
+    """Yield (start_code_bytes, nal_bytes) for each Annex B NAL unit in fp.
+
+    nal_bytes includes the 2-byte HEVC NAL unit header. Trailing data without
+    a start code (usually zeros) is yielded as (None, data).
     """
-    """
+    buf = bytearray()
+    eof = False
 
-    if args.infile == args.outfile :
-        print ('Error! Source and Destination can not be the same file!')
-        sys.exit()
+    def read_more():
+        nonlocal eof
+        data = fp.read(chunk_size)
+        if data:
+            buf.extend(data)
+            return True
+        eof = True
+        return False
 
-    if not os.path.exists(args.infile) :
-        print ('Error! Given input file name not found! Please check path given in CMD or set in script code!')
-        sys.exit()
-    if md_arg_str :
-        md = re.findall('\d+',md_arg_str)
-        if len(md) != 10 :
-            print ('Specified wrong "-masterdisplay" parameter! Please check!\n Example: G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1) or do not specify')
-            sys.exit()
+    def find_sc(start):
+        i = buf.find(START_CODE, start)
+        if i < 0:
+            return -1
+        if i - 1 >= start and buf[i - 1] == 0:
+            return i - 1
+        return i
 
-    if maxcll :
-        mcll = re.findall('\d+',maxcll)
-    sei_ok = 0 
-    
-    F = open (args.infile,'r+b')
-    o = open (args.outfile,'wb')
-
-    print ('Parsing the infile:')
-    print ('')
-    print ('==========================')
-    print ('')
-    print ('Prepending SEI data')
-    s = BitStream(F.read(chunk))
-    
-    nals = list(s.findall('0x000001', bytealigned=True))
-    sps_nals = list(s.findall('0x00000142', bytealigned=True))
-    sei_pref_nals = list (s.findall('0x0000014e', bytealigned=True))
-    size = [y - x for x,y in zip(nals,nals[1:])]
-    sps_pos = list(set(nals).intersection(sps_nals))
-    sei_pref_nals_pos = list(set(nals).intersection(sei_pref_nals))
-    sps_size = size[nals.index(sps_nals[0])]
-    if sei_pref_nals :
-        sei_pref_nal_size = ( size[nals.index(sei_pref_nals[0])])
-### MAXCLL & MAXFALL ###
-
-    if args.maxcll or md_arg_str :
-        sei_forbidden_zero_bit  = 0
-        sei_nal_unit_type = 39
-        sei_nuh_layer_id = 0
-        sei_nuh_temporal_id_plus1 = 1
-        new_sei_string = pack ('uint:1,2*uint:6,uint:3',sei_forbidden_zero_bit,sei_nal_unit_type,sei_nuh_layer_id,sei_nuh_temporal_id_plus1)
-        print ('Starting new SEI NALu...')
-
-        if maxcll :
-            sei_last_payload_type_byte = 144
-            sei_last_payload_size_byte = 4
-            sei_max_content_light_level = int(mcll[0])
-            sei_max_pic_average_light_level = int(mcll[1])
-            new_sei_string += pack ('2*uint:8,2*uint:16',sei_last_payload_type_byte,sei_last_payload_size_byte,sei_max_content_light_level,sei_max_pic_average_light_level)
-            print ('SEI message with MaxCLL=',sei_max_content_light_level,' and MaxFall=',sei_max_pic_average_light_level,' created in SEI NAL')
-
-        if md_arg_str :
-            md_sei_last_payload_type_byte = 137
-            md_sei_last_payload_size_byte = 24
-            #MD string ref
-            #G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)
-            new_sei_string += pack ('2*uint:8',md_sei_last_payload_type_byte,md_sei_last_payload_size_byte)
-            for i in range (len(md)-2) :
-                new_sei_string += pack ('uint:16',int(md[i]))
-
-            new_sei_string += pack ('uint:32',int(md[8]))
-            new_sei_string += pack ('uint:32',int(md[9]))
-
-            new_sei_string.replace ('0x0000','0x000003',bytealigned=True)
-            print ('SEI message Mastering Display Data',md_arg_str,'created in SEI NAL')     
-
-        new_sei_string = '0x00000001' + new_sei_string + '0x00'
-        sei_ok = True
-
-
-
-### ------------------ ###   
-    
-    print ('Looking for SPS.........', sps_pos)
-    print ('SPS_Nals_addresses', sps_pos)
-    print ('SPS NAL Size', sps_size)
-    print ('Starting reading SPS NAL contents')
-
-    
-    s.pos = sps_pos[0]
-    t = s.peek(sps_size)
-
-    t.pos = t.pos + 24
-
-    forbidden_zero_bit  = t.read('uint:1')
-    nal_unit_type = t.read('uint:6')
-    nuh_layer_id = t.read('uint:6')
-    nuh_temporal_id_plus1 = t.read('uint:3')
-    nal_t = t[:]
-
-# 7.3.1.1
-    # Convert NAL data (Annex B format) to RBSP data
-
-    t.tobytes()
-    t.replace ('0x000003','0x0000')
-    
-    
-# SPS parse block
-
-
-    sps_video_parameter_set_id = t.read('uint:4')
-    sps_max_sub_layers_minus1 = t.read('uint:3')
-    sps_temporal_id_nesting_flag = t.read('uint:1')
-    ptl = profile_tier_level(t, sps_max_sub_layers_minus1)
-    sps_seq_parameter_set_id = t.read('ue')
-    chroma_format_idc = t.read('ue')
-    if chroma_format_idc == 3:
-        separate_colour_plane_flag = t.read('uint:1')
-    pic_width_in_luma_samples = t.read ('ue')
-    pic_height_in_luma_samples = t.read ('ue')
-    conformance_window_flag = t.read ('uint:1')
-    if (conformance_window_flag) :
-        conf_win_left_offset = t.read('ue')
-        conf_win_right_offset = t.read('ue')
-        conf_win_top_offset = t.read('ue')
-        conf_win_bottom_offset = t.read('ue')
-    bit_depth_luma_minus8 = t.read ('ue')
-    bit_depth_chroma_minus8 = t.read ('ue')
-    log2_max_pic_order_cnt_lsb_minus4 = t.read('ue')
-    sps_sub_layer_ordering_info_present_flag = t.read('uint:1')
-#   for (i = (sps_sub_layer_ordering_info_present_flag ? 0 : sps.max_sub_layers_minus1); i <= sps.max_sub_layers_minus1; i++)
-    if sps_sub_layer_ordering_info_present_flag :
-            sps_max_dec_pic_buffering_minus1 = t.read('ue')
-            sps_max_num_reorder_pics = t.read('ue')
-            sps_max_latency_increase_plus1 = t.read('ue')
-
-    log2_min_luma_coding_block_size_minus3 = t.read ('ue')
-    log2_diff_max_min_luma_coding_block_size = t.read ('ue')
-    log2_min_luma_transform_block_size_minus2 = t.read ('ue')
-    log2_diff_max_min_luma_transform_block_size = t.read ('ue')
-    max_transform_hierarchy_depth_inter = t.read ('ue')
-    max_transform_hierarchy_depth_intra = t.read ('ue')
-    scaling_list_enabled_flag = t.read ('uint:1')
-    """
-    if( scaling_list_enabled_flag ) {
-    sps_scaling_list_data_present_flag u(1)
-    if( sps_scaling_list_data_present_flag )
-    scaling_list_data( )
-    }
-    """
-    amp_enabled_flag = t.read ('uint:1')
-    sample_adaptive_offset_enabled_flag = t.read ('uint:1')
-    pcm_enabled_flag = t.read ('uint:1')
-    if pcm_enabled_flag :
-        pcm_sample_bit_depth_luma_minus1 = t.read ('uint:4')
-        pcm_sample_bit_depth_chroma_minus1 = t.read ('uint:4')
-        log2_min_pcm_luma_coding_block_size_minus3  = t.read ('ue')
-        log2_diff_max_min_pcm_luma_coding_block_size = t.read ('ue')
-        pcm_loop_filter_disabled_flag = t.read ('uint:1')
-    num_short_term_ref_pic_sets = t.read ('ue')
-    if num_short_term_ref_pic_sets :
-        for i in range (num_short_term_ref_pic_sets):
-            if i != 0 :
-                inter_ref_pic_set_prediction_flag = t.read ('uint:1')
-        
-            if not 'inter_ref_pic_set_prediction_flag' in globals() :
-                """    
-            
-                if i == num_short_term_ref_pic_sets :
-                    delta_idx_minus1 = t.read ('ue')
-                if not 'delta_idx_minus1' in globals():
-                    delta_idx_minus1 = 0
-                delta_rps_sign = t.read ('uint:1')
-                abs_delta_rps_minus1 = t.read ('ue')
-                for j in range (NumDeltaPoc) :
-                    used_by_curr_pic_flag[j] = t.read ('uint:1')
-                if used_by_curr_pic_flag[j] :
-                    use_delta_flag[j] = t.read ('uint:1')
-        
-             else:      
-                """            
-            
-                num_negative_pics = t.read ('ue')
-                num_positive_pics = t.read ('ue')
-                delta_poc_s0_minus1 = [t.read ('ue') for _ in range (num_negative_pics)]
-                used_by_curr_pic_s0_flag = [ t.read ('uint:1') for _ in range (num_negative_pics)]
-                delta_poc_s1_minus1 = [t.read ('ue') for _ in range(num_positive_pics)]
-                used_by_curr_pic_s1_flag = [t.read ('uint:1') for _ in range(num_positive_pics)]
-
-          
-    long_term_ref_pics_present_flag = t.read ('uint:1')
-    if long_term_ref_pics_present_flag :
-        num_long_term_ref_pics_sps = t.read ('ue')
-        
-        for i in range < (num_long_term_ref_pics_sps): 
-            lt_ref_pic_poc_lsb_sps[i] = t.read ('ue')
-            used_by_curr_pic_lt_sps_flag[i] = t.read ('uint:1')
-       
-    sps_temporal_mvp_enabled_flag = t.read ('uint:1')
-    strong_intra_smoothing_enabled_flag = t.read ('uint:1')
-    vui_parameters_present_flag = t.read ('uint:1')
-    if vui_parameters_present_flag :
-       vp = vui_parameters(t)
-    sps_extension_present_flag = t.read ('uint:1')
-    if sps_extension_present_flag :
-        sps_range_extension_flag = t.read ('uint:1')
-        sps_multilayer_extension_flag = t.read ('uint:1')
-        sps_3d_extension_flag = t.read ('uint:1')
-        sps_extension_5bits = t.read ('uint:1')
-    tb = rbsp_trailing_bits(t,len(t))
-    print ('Reading of SPS NAL finished. Read ',len(t),' of SPS NALu data.\n')
-    
-# print block
-    """
-    print ('sps_video_parameter_set_id', sps_video_parameter_set_id)
-    print ('sps_max_sub_layers_minus1', sps_max_sub_layers_minus1)
-    print ('sps_temporal_id_nesting_flag', sps_temporal_id_nesting_flag)
-    ptl.show()
-    print ('sps_seq_parameter_set_id', sps_seq_parameter_set_id)
-    print ('chroma_format_idc', chroma_format_idc)
-    if chroma_format_idc == 3:
-        print ('separate_colour_plane_flag', separate_colour_plane_flag)
-    print ('pic_width_in_luma_samples ', pic_width_in_luma_samples) #produces wrong number
-    print ('pic_height_in_luma_samples', pic_height_in_luma_samples) #produces wrong number
-    print ('conformance_window_flag', conformance_window_flag)
-    print ('bit_depth_luma_minus8', bit_depth_luma_minus8)
-    print ('bit_depth_chroma_minus8', bit_depth_chroma_minus8)
-    print ('log2_max_pic_order_cnt_lsb_minus4', log2_max_pic_order_cnt_lsb_minus4)
-    print ('sps_sub_layer_ordering_info_present_flag', sps_sub_layer_ordering_info_present_flag)
-
-    if sps_sub_layer_ordering_info_present_flag :
-       print ('sps_max_dec_pic_buffering_minus1', sps_max_dec_pic_buffering_minus1)
-       print ('sps_max_num_reorder_pics', sps_max_num_reorder_pics)
-       print ('sps_max_latency_increase_plus1', sps_max_latency_increase_plus1)
-    
-    print ('log2_min_luma_coding_block_size_minus3',log2_min_luma_coding_block_size_minus3)
-    print ('log2_diff_max_min_luma_coding_block_size',log2_diff_max_min_luma_coding_block_size)
-    print ('log2_min_luma_transform_block_size_minus2',log2_min_luma_transform_block_size_minus2)
-    print ('log2_diff_max_min_luma_transform_block_size', log2_diff_max_min_luma_transform_block_size)
-    print ('max_transform_hierarchy_depth_inter', max_transform_hierarchy_depth_inter)
-    print ('max_transform_hierarchy_depth_intra', max_transform_hierarchy_depth_intra)
-    print ('scaling_list_enabled_flag',scaling_list_enabled_flag)
-    print ('amp_enabled_flag',amp_enabled_flag)
-    print ('sample_adaptive_offset_enabled_flag',sample_adaptive_offset_enabled_flag)
-    print ('pcm_enabled_flag',pcm_enabled_flag)
-    if pcm_enabled_flag :
-        print ('pcm_sample_bit_depth_luma_minus1',pcm_sample_bit_depth_luma_minus1)
-        print ('pcm_sample_bit_depth_chroma_minus1',pcm_sample_bit_depth_chroma_minus1)
-        print ('log2_min_pcm_luma_coding_block_size_minus3',log2_min_pcm_luma_coding_block_size_minus3)
-        print ('log2_diff_max_min_pcm_luma_coding_block_size',log2_diff_max_min_pcm_luma_coding_block_size)
-        print ('pcm_loop_filter_disabled_flag',pcm_loop_filter_disabled_flag)
-    print ('num_short_term_ref_pic_sets',num_short_term_ref_pic_sets)
-    print ('long_term_ref_pics_present_flag',long_term_ref_pics_present_flag)
-    print ('sps_temporal_mvp_enabled_flag',sps_temporal_mvp_enabled_flag)
-    print ('strong_intra_smoothing_enabled_flag',strong_intra_smoothing_enabled_flag)
-    print ('vui_parameters_present_flag',vui_parameters_present_flag)
-    if vui_parameters_present_flag :
-        vp.show()
-    print ('sps_extension_present_flag',sps_extension_present_flag)
-    """
-# New BS write Block
-    print ('Making modified SPS NALu...')
-    new_bs = BitStream()
-    new_bs += pack('uint:4,uint:3,uint:1',sps_video_parameter_set_id,sps_max_sub_layers_minus1,sps_temporal_id_nesting_flag)
-    new_bs += pack ('uint:2,uint:1,uint:5',ptl.general_profile_space, ptl.general_tier_flag,ptl.general_profile_idc)
-    for i in range (32) :
-        new_bs += pack('uint:1',int(ptl.general_profile_compatibility_flag[i]))
-    new_bs += pack ('uint:1',ptl.general_progressive_source_flag)
-    new_bs += pack ('uint:1',ptl.general_interlaced_source_flag)
-    new_bs += pack ('uint:1',ptl.general_non_packed_constraint_flag)
-    new_bs += pack ('uint:1',ptl.general_frame_only_constraint_flag)
-    new_bs += pack ('uint:44',ptl.general_reserved_zero_44bits)
-    new_bs += pack ('uint:8',ptl.general_level_idc)
-    new_bs += pack ('ue',sps_seq_parameter_set_id)
-    new_bs += pack ('ue',chroma_format_idc)
-    if chroma_format_idc == 3:
-        new_bs += pack ('uint:1',separate_colour_plane_flag)
-    new_bs += pack ('ue',pic_width_in_luma_samples)
-    new_bs += pack ('ue',pic_height_in_luma_samples)
-    new_bs += pack ('uint:1',conformance_window_flag)
-    if (conformance_window_flag) :
-        new_bs += pack ('ue',conf_win_left_offset)
-        new_bs += pack ('ue',conf_win_right_offset)
-        new_bs += pack ('ue',conf_win_top_offset)
-        new_bs += pack ('ue',conf_win_bottom_offset)
-    new_bs += pack ('ue',bit_depth_luma_minus8)
-    new_bs += pack ('ue',bit_depth_chroma_minus8)
-    new_bs += pack ('ue',log2_max_pic_order_cnt_lsb_minus4)
-    new_bs += pack ('uint:1',sps_sub_layer_ordering_info_present_flag)
-#   for (i = (sps_sub_layer_ordering_info_present_flag ? 0 : sps.max_sub_layers_minus1); i <= sps.max_sub_layers_minus1; i++)
-    if sps_sub_layer_ordering_info_present_flag :
-            new_bs += pack ('ue',sps_max_dec_pic_buffering_minus1)
-            new_bs += pack ('ue',sps_max_num_reorder_pics)
-            new_bs += pack ('ue',sps_max_latency_increase_plus1)
-    new_bs += pack ('ue',log2_min_luma_coding_block_size_minus3)
-    new_bs += pack ('ue',log2_diff_max_min_luma_coding_block_size)
-    new_bs += pack ('ue',log2_min_luma_transform_block_size_minus2)
-    new_bs += pack ('ue',log2_diff_max_min_luma_transform_block_size)
-    new_bs += pack ('ue',max_transform_hierarchy_depth_inter)
-    new_bs += pack ('ue',max_transform_hierarchy_depth_intra)
-    new_bs += pack ('uint:1',scaling_list_enabled_flag)
-    #
-    new_bs += pack ('uint:1',amp_enabled_flag)
-    new_bs += pack ('uint:1',sample_adaptive_offset_enabled_flag)
-    new_bs += pack ('uint:1',pcm_enabled_flag)
-    if pcm_enabled_flag :
-        new_bs += pack ('uint:4',pcm_sample_bit_depth_luma_minus1)
-        new_bs += pack ('uint:4',pcm_sample_bit_depth_chroma_minus1)
-        new_bs += pack ('ue',log2_min_pcm_luma_coding_block_size_minus3)
-        new_bs += pack ('ue',log2_diff_max_min_pcm_luma_coding_block_size)
-        new_bs += pack ('uint:1',pcm_loop_filter_disabled_flag)
-    new_bs += pack ('ue',num_short_term_ref_pic_sets)
-
-
-    if num_short_term_ref_pic_sets :
-        for i in range (num_short_term_ref_pic_sets) :
-            if i != 0 :
-                new_bs += pack ('uint:1',inter_ref_pic_set_prediction_flag)
-
-        
-        
-            if  not 'inter_ref_pic_set_prediction_flag' in globals() :
-                """     
-                if i == num_short_term_ref_pic_sets :
-                    new_bs += pack ('ue',delta_idx_minus1)
-                new_bs += pack ('uint:1', delta_rps_sign)
-                new_bs += pack ('ue',abs_delta_rps_minus1)
-                for j in range (NumDeltaPocs[i - (delta_idx_minus1 +1)]) :
-                    new_bs += pack ('uint:1', used_by_curr_pic_flag[j])
-                    if used_by_curr_pic_flag[j] :
-                        new_bs += pack ('uint:1',use_delta_flag[j])
-        
-            else :
-                """    
-                new_bs += pack ('ue',num_negative_pics)
-                new_bs += pack ('ue',num_positive_pics)
-                new_bs += [pack ('ue',delta_poc_s0_minus1[_]) for _ in range (num_negative_pics)]
-                new_bs += [pack ('uint:1',used_by_curr_pic_s0_flag[_]) for _ in range (num_negative_pics)]
-                new_bs += [pack ('ue',delta_poc_s1_minus1[_]) for _ in range(num_positive_pics)]
-                new_bs += [pack ('uint:1',used_by_curr_pic_s1_flag[_]) for _ in range(num_positive_pics)]
-        
-
-    new_bs += pack ('uint:1',long_term_ref_pics_present_flag)
-    if long_term_ref_pics_present_flag :
-        new_bs += pack ('ue',num_long_term_ref_pics_sps)
-    new_bs += pack ('uint:1',sps_temporal_mvp_enabled_flag)
-    new_bs += pack ('uint:1',strong_intra_smoothing_enabled_flag)
-    new_bs += pack ('uint:1',vui_parameters_present_flag)
-# VUI VP pack Section
-    if vui_parameters_present_flag :
-       new_bs += pack ('uint:1',vp.aspect_ratio_info_present_flag)
-       if vp.aspect_ratio_info_present_flag :
-            new_bs += pack ('uint:8',vp.aspect_ratio_idc)
-            if vp.aspect_ratio_idc == 255 :
-                new_bs += pack ('uint:16',vp.sar_width)
-                new_bs += pack ('uint:16',vp.sar_height)
-       new_bs += pack ('uint:1',vp.overscan_info_present_flag)
-       if vp.overscan_info_present_flag :
-           new_bs += pack ('uint:1',vp.overscan_appropriate_flag)
-       new_bs += pack ('uint:1',vp.video_signal_type_present_flag)
-       if vp.video_signal_type_present_flag :
-           new_bs += pack ('uint:3',vp.video_format)
-           new_bs += pack ('uint:1',vp.video_full_range_flag)
-           new_bs += pack ('uint:1',vp.colour_description_present_flag)
-           if vp.colour_description_present_flag :
-               new_bs += pack ('uint:8',vp.colour_primaries)
-               new_bs += pack ('uint:8',vp.transfer_characteristics)
-               new_bs += pack ('uint:8',vp.matrix_coeffs)
-       new_bs += pack ('uint:1',vp.chroma_loc_info_present_flag)
-       if vp.chroma_loc_info_present_flag :
-           new_bs += pack ('ue',vp.chroma_sample_loc_type_top_field)
-           new_bs += pack ('ue',vp.chroma_sample_loc_type_bottom_field)
-       new_bs += pack ('uint:1',vp.neutral_chroma_indication_flag)
-       new_bs += pack ('uint:1',vp.field_seq_flag)
-       new_bs += pack ('uint:1',vp.frame_field_info_present_flag)
-       new_bs += pack ('uint:1',vp.default_display_window_flag)
-       if vp.default_display_window_flag :
-           new_bs += pack ('ue',vp.def_disp_win_left_offset)
-           new_bs += pack ('ue',vp.def_disp_win_right_offset)
-           new_bs += pack ('ue',vp.def_disp_win_top_offset)
-           new_bs += pack ('ue',vp.def_disp_win_bottom_offset)
-       new_bs += pack ('uint:1',vp.vui_timing_info_present_flag)
-       if vp.vui_timing_info_present_flag :
-           new_bs += pack ('uint:32',vp.vui_num_units_in_tick)
-           new_bs += pack ('uint:32',vp.vui_time_scale)
-           new_bs += pack ('uint:1',vp.vui_poc_proportional_to_timing_flag)
-           if vp.vui_poc_proportional_to_timing_flag :
-               new_bs += pack ('ue',vp.vui_num_ticks_poc_diff_one_minus1)
-           new_bs += pack ('uint:1',vp.vui_hrd_parameters_present_flag)
-           """
-           if( vui_hrd_parameters_present_flag )
-           hrd_parameters( 1, sps_max_sub_layers_minus1 )
-           """
-       new_bs += pack ('uint:1',vp.bitstream_restriction_flag)
-       if vp. bitstream_restriction_flag :
-           new_bs += pack ('uint:1',vp.tiles_fixed_structure_flag)
-           new_bs += pack ('uint:1',vp.motion_vectors_over_pic_boundaries_flag)
-           new_bs += pack ('uint:1',vp.restricted_ref_pic_lists_flag)
-           new_bs += pack ('ue',vp.min_spatial_segmentation_idc)
-           new_bs += pack ('ue',vp.max_bytes_per_pic_denom)
-           new_bs += pack ('ue',vp.max_bits_per_min_cu_denom)
-           new_bs += pack ('ue',vp.log2_max_mv_length_horizontal)
-           new_bs += pack ('ue',vp.log2_max_mv_length_vertical)
-
-    new_bs += pack ('uint:1',sps_extension_present_flag)
-    if sps_extension_present_flag :
-        new_bs += pack ('uint:1',sps_range_extension_flag)
-        new_bs += pack ('uint:1',sps_multilayer_extension_flag)
-        new_bs += pack ('uint:1',sps_3d_extension_flag)
-        new_bs += pack ('uint:1',sps_extension_5bits)
-
-    new_bs += pack ('uint:1',tb.rbsp_stop_one_bit)
-    while len(new_bs) < t.pos :
-        new_bs += pack ('uint:1',tb.rbsp_alignment_zero_bit)
-
-#    self.sub_layer_profile_present_flag = []
-#    self.sub_layer_level_present_flag = []
-#    for i in range(maxNumSubLayersMinus1):
-#        self.sub_layer_profile_present_flag.append(t.read('uint:1'))
-#        self.sub_layer_level_present_flag.append(t.read('uint:1'))
-    
-    pre_new_bs = pack ('uint:1,2*uint:6,uint:3', forbidden_zero_bit,nal_unit_type,nuh_layer_id,nuh_temporal_id_plus1)
-    new_bs.replace ('0x0000','0x000003',bytealigned=True)
-    new_bs = pre_new_bs + new_bs + '0x00'
-    nal_t_rep = nal_t[24:]
-    repl = s.replace (nal_t_rep,new_bs, bytealigned=True)
-    print ('Made modified SPS NALu - OK')
-    if sei_ok :
-        s.prepend (new_sei_string)
-        print ('New SEI prepended')
-    print ('Writing new stream...')
-    s.tofile(o)
-    progr = chunk
+    # locate the first start code
+    sc = -1
     while True:
-        s = F.read(chunk)
-        o.write(s)
-        if progr < os.path.getsize(args.infile):
-            print ('\rProgress ',int(round((progr/os.path.getsize(args.infile))*100)),'%',end='')
-        progr = progr + chunk
-        if not s:
+        sc = find_sc(0)
+        if sc >= 0:
             break
-    o.close()
-    F.close()
-    print ('\rProgress: 100 %')
-    print ('=====================')
-    print ('Done!')
-    print ('')
-    print ('File ',args.outfile,' created.')
-    sys.exit()
-if __name__ == "__main__":
-    main()
+        if eof:
+            if bytes(buf).strip(b'\x00'):
+                yield None, bytes(buf)
+            return
+        if len(buf) > 2:
+            del buf[:-2]
+        read_more()
+
+    while True:
+        nxt = find_sc(sc + 3)
+        if nxt < 0:
+            if not eof:
+                read_more()
+                continue
+            nxt = len(buf)
+        if buf[sc:sc + 4] == b'\x00\x00\x00\x01':
+            code_len = 4
+        else:
+            code_len = 3
+        nal = bytes(buf[sc + code_len:nxt])
+        start_code = bytes(buf[sc:sc + code_len])
+        yield start_code, nal
+        if nxt >= len(buf):
+            return
+        del buf[:nxt]
+        sc = 0
+
+
+def nal_type(nal):
+    if len(nal) < 2:
+        return None
+    return (nal[0] >> 1) & 0x3F
+
+
+# ---------------------------------------------------------------------------
+# SEI handling
+# ---------------------------------------------------------------------------
+def parse_sei_messages(rbsp):
+    """Return list of (payload_type, payload_bytes) from SEI RBSP."""
+    msgs = []
+    i = 0
+    n = len(rbsp)
+    while i < n:
+        if rbsp[i] == 0x80:  # rbsp_trailing_bits
+            break
+        ptype = 0
+        while i < n and rbsp[i] == 0xFF:
+            ptype += 255
+            i += 1
+        if i >= n:
+            break
+        ptype += rbsp[i]
+        i += 1
+        psize = 0
+        while i < n and rbsp[i] == 0xFF:
+            psize += 255
+            i += 1
+        if i >= n:
+            break
+        psize += rbsp[i]
+        i += 1
+        payload = rbsp[i:i + psize]
+        i += psize
+        msgs.append((ptype, payload))
+    return msgs
+
+
+def build_sei_nal(messages):
+    """Build prefix SEI NAL unit (including 2-byte header) from [(type, payload)]."""
+    rbsp = bytearray()
+    for ptype, payload in messages:
+        b = ptype
+        while b >= 255:
+            rbsp.append(255)
+            b -= 255
+        rbsp.append(b)
+        b = len(payload)
+        while b >= 255:
+            rbsp.append(255)
+            b -= 255
+        rbsp.append(b)
+        rbsp.extend(payload)
+    rbsp.append(0x80)  # rbsp_trailing_bits
+    header = bytes([(NAL_SEI_PREFIX << 1) & 0x7E, 0x01])  # type 39, layer 0, tid+1 = 1
+    return header + rbsp_to_ebsp(bytes(rbsp))
+
+
+def make_cll_payload(maxcll, maxfall):
+    return bytes([(maxcll >> 8) & 0xFF, maxcll & 0xFF,
+                  (maxfall >> 8) & 0xFF, maxfall & 0xFF])
+
+
+def make_mdcv_payload(md):
+    # md: 8 x uint16 primaries / white point (G, B, R, WP order as HEVC expects),
+    #     then max_display_mastering_luminance u32, min_display_mastering_luminance u32
+    out = bytearray()
+    for v in md[:8]:
+        out += bytes([(v >> 8) & 0xFF, v & 0xFF])
+    for v in md[8:10]:
+        out += bytes([(v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF])
+    return bytes(out)
+
+
+# ---------------------------------------------------------------------------
+# SPS parsing (only as far as the VUI video_signal_type / chroma_loc fields)
+# ---------------------------------------------------------------------------
+class SpsParser(object):
+    def __init__(self, rbsp_bytes):
+        self.r = BitReader(bits_from_bytes(rbsp_bytes))
+        self.vui_present_pos = None
+        self.vui_present = False
+        self.vsig_start = self.vsig_end = None
+        self.vsig_present = False
+        self.vsig_values = None
+        self.chroma_start = self.chroma_end = None
+        self.chroma_present = False
+        self.chroma_values = None
+
+    def _ptl_profile(self):
+        r = self.r
+        r.u(2)   # general_profile_space
+        r.u(1)   # general_tier_flag
+        r.u(5)   # general_profile_idc
+        r.u(32)  # general_profile_compatibility_flag
+        r.u(1)   # general_progressive_source_flag
+        r.u(1)   # general_interlaced_source_flag
+        r.u(1)   # general_non_packed_constraint_flag
+        r.u(1)   # general_frame_only_constraint_flag
+        r.u(44)  # general constraint/reserved 44 bits
+
+    def parse_ptl(self, max_sub_layers_minus1):
+        self._ptl_profile()
+        self.r.u(8)  # general_level_idc
+        sub_profile = []
+        sub_level = []
+        for i in range(max_sub_layers_minus1):
+            sub_profile.append(self.r.u(1))
+            sub_level.append(self.r.u(1))
+        if max_sub_layers_minus1 > 0:
+            for i in range(max_sub_layers_minus1, 8):
+                self.r.u(2)  # reserved_zero_2bits
+        for i in range(max_sub_layers_minus1):
+            if sub_profile[i]:
+                self._ptl_profile()
+            if sub_level[i]:
+                self.r.u(8)
+
+    def parse_scaling_list_data(self):
+        r = self.r
+        for size_id in range(4):
+            matrix_id = 0
+            while matrix_id < 6:
+                pred_mode = r.u(1)
+                if pred_mode == 0:
+                    r.ue()  # scaling_list_pred_matrix_id_delta
+                else:
+                    coef_num = min(64, 1 << (4 + (size_id << 1)))
+                    if size_id > 1:
+                        r.se()  # scaling_list_dc_coef_minus8
+                    for i in range(coef_num):
+                        r.se()  # scaling_list_delta_coef
+                matrix_id += 3 if size_id == 3 else 1
+
+    def parse_st_rps(self, idx, num_sets, num_delta_pocs):
+        r = self.r
+        inter_pred = 0
+        if idx != 0:
+            inter_pred = r.u(1)
+        if inter_pred:
+            delta_idx_minus1 = 0
+            if idx == num_sets:
+                delta_idx_minus1 = r.ue()
+            r.u(1)   # delta_rps_sign
+            r.ue()   # abs_delta_rps_minus1
+            ref_idx = idx - (delta_idx_minus1 + 1)
+            num_delta = num_delta_pocs[ref_idx] if 0 <= ref_idx < len(num_delta_pocs) else 0
+            cnt = 0
+            for j in range(num_delta + 1):
+                used = r.u(1)
+                use_delta = 1
+                if not used:
+                    use_delta = r.u(1)
+                if use_delta:
+                    cnt += 1
+            num_delta_pocs.append(cnt)
+        else:
+            num_negative = r.ue()
+            num_positive = r.ue()
+            for i in range(num_negative):
+                r.ue()  # delta_poc_s0_minus1
+                r.u(1)  # used_by_curr_pic_s0_flag
+            for i in range(num_positive):
+                r.ue()  # delta_poc_s1_minus1
+                r.u(1)  # used_by_curr_pic_s1_flag
+            num_delta_pocs.append(num_negative + num_positive)
+
+    def parse(self):
+        r = self.r
+        r.u(4)      # sps_video_parameter_set_id
+        max_sub = r.u(3)
+        r.u(1)      # sps_temporal_id_nesting_flag
+        self.parse_ptl(max_sub)
+        r.ue()      # sps_seq_parameter_set_id
+        chroma_format_idc = r.ue()
+        if chroma_format_idc == 3:
+            r.u(1)  # separate_colour_plane_flag
+        r.ue()      # pic_width_in_luma_samples
+        r.ue()      # pic_height_in_luma_samples
+        if r.u(1):  # conformance_window_flag
+            for _ in range(4):
+                r.ue()
+        r.ue()      # bit_depth_luma_minus8
+        r.ue()      # bit_depth_chroma_minus8
+        log2_max_poc_lsb_minus4 = r.ue()
+        ordering_present = r.u(1)
+        start = 0 if ordering_present else max_sub
+        for i in range(start, max_sub + 1):
+            r.ue()  # sps_max_dec_pic_buffering_minus1
+            r.ue()  # sps_max_num_reorder_pics
+            r.ue()  # sps_max_latency_increase_plus1
+        for _ in range(6):
+            r.ue()
+        scaling_list_enabled = r.u(1)
+        if scaling_list_enabled:
+            if r.u(1):  # sps_scaling_list_data_present_flag
+                self.parse_scaling_list_data()
+        r.u(1)      # amp_enabled_flag
+        r.u(1)      # sample_adaptive_offset_enabled_flag
+        if r.u(1):  # pcm_enabled_flag
+            r.u(4)
+            r.u(4)
+            r.ue()
+            r.ue()
+            r.u(1)
+        num_st_rps = r.ue()
+        num_delta_pocs = []
+        for i in range(num_st_rps):
+            self.parse_st_rps(i, num_st_rps, num_delta_pocs)
+        if r.u(1):  # long_term_ref_pics_present_flag
+            num_lt = r.ue()
+            for _ in range(num_lt):
+                r.u(log2_max_poc_lsb_minus4 + 4)  # lt_ref_pic_poc_lsb_sps
+                r.u(1)                            # used_by_curr_pic_lt_sps_flag
+        r.u(1)      # sps_temporal_mvp_enabled_flag
+        r.u(1)      # strong_intra_smoothing_enabled_flag
+        self.vui_present_pos = r.pos
+        self.vui_present = r.u(1)
+        if not self.vui_present:
+            return
+        # ---- VUI ----
+        if r.u(1):  # aspect_ratio_info_present_flag
+            if r.u(8) == 255:
+                r.u(16)
+                r.u(16)
+        if r.u(1):  # overscan_info_present_flag
+            r.u(1)
+        self.vsig_start = r.pos
+        self.vsig_present = r.u(1)
+        if self.vsig_present:
+            fmt = r.u(3)
+            full = r.u(1)
+            cd = r.u(1)
+            prim = trc = mtx = 2  # 'undef' when colour description is absent
+            if cd:
+                prim = r.u(8)
+                trc = r.u(8)
+                mtx = r.u(8)
+            self.vsig_values = (fmt, full, cd, prim, trc, mtx)
+        self.vsig_end = r.pos
+        self.chroma_start = r.pos
+        self.chroma_present = r.u(1)
+        if self.chroma_present:
+            top = r.ue()
+            bottom = r.ue()
+            self.chroma_values = (top, bottom)
+        self.chroma_end = r.pos
+
+
+def patch_sps(nal, args):
+    """Return SPS NAL bytes with requested VUI fields patched (bit-spliced)."""
+    if len(nal) < 3:
+        return nal
+    header = nal[:2]
+    rbsp = ebsp_to_rbsp(nal[2:])
+    sps = SpsParser(rbsp)
+    try:
+        sps.parse()
+    except ValueError as e:
+        raise RuntimeError('SPS parsing failed (%s). This stream uses SPS features not supported by nvhsp.' % e)
+
+    want_vsig = any(v is not None for v in (args.colorprim, args.transfer, args.colormatrix,
+                                            args.videoformat, args.full_range))
+    want_chroma = args.chromaloc is not None
+    if not want_vsig and not want_chroma:
+        return nal
+
+    bits = bits_from_bytes(rbsp)
+
+    opt_fmt = VID_FMT_LIST.index(args.videoformat) if args.videoformat is not None else None
+    opt_full = RANGE_LIST.index(args.full_range) if args.full_range is not None else None
+    opt_prim = PRIM_LIST.index(args.colorprim) if args.colorprim is not None else None
+    opt_trc = TRC_LIST.index(args.transfer) if args.transfer is not None else None
+    opt_mtx = MTX_LIST.index(args.colormatrix) if args.colormatrix is not None else None
+    opt_chroma = args.chromaloc
+
+    if not sps.vui_present:
+        # No VUI block at all: build a minimal one (only possible when VUI fields requested).
+        if not want_vsig:
+            return nal
+        fmt = opt_fmt if opt_fmt is not None else 5
+        full = opt_full if opt_full is not None else 0
+        prim = opt_prim if opt_prim is not None else 2
+        trc = opt_trc if opt_trc is not None else 2
+        mtx = opt_mtx if opt_mtx is not None else 2
+        block = '1'  # vui_parameters_present_flag
+        block += '0'  # aspect_ratio_info_present_flag
+        block += '0'  # overscan_info_present_flag
+        block += '1' + '{:03b}'.format(fmt) + '{:d}'.format(full) + '1'
+        block += '{:08b}{:08b}{:08b}'.format(prim, trc, mtx)
+        if opt_chroma is not None:
+            block += '1' + ue_bits(opt_chroma) + ue_bits(opt_chroma)
+        else:
+            block += '0'
+        block += '00000'  # neutral_chroma, field_seq, frame_field_info, default_display_window, timing_info
+        block += '0'      # bitstream_restriction_flag
+        new_bits = bits[:sps.vui_present_pos] + block + bits[sps.vui_present_pos + 1:]
+        new_bits = fix_rbsp_trailing(new_bits)
+        return header + rbsp_to_ebsp(bytes_from_bits(new_bits))
+
+    # ---- video_signal_type block ----
+    r1 = None
+    if want_vsig:
+        if sps.vsig_present:
+            fmt, full, cd, prim, trc, mtx = sps.vsig_values
+            if opt_fmt is not None:
+                fmt = opt_fmt
+            if opt_full is not None:
+                full = opt_full
+            if any(v is not None for v in (opt_prim, opt_trc, opt_mtx)):
+                cd = 1
+            if cd:
+                if opt_prim is not None:
+                    prim = opt_prim
+                if opt_trc is not None:
+                    trc = opt_trc
+                if opt_mtx is not None:
+                    mtx = opt_mtx
+            r1 = (sps.vsig_start, sps.vsig_end,
+                  '1' + '{:03b}'.format(fmt) + '{:d}'.format(full) + '{:d}'.format(cd) +
+                  ('{:08b}{:08b}{:08b}'.format(prim, trc, mtx) if cd else ''))
+        else:
+            fmt = opt_fmt if opt_fmt is not None else 5
+            full = opt_full if opt_full is not None else 0
+            prim = opt_prim if opt_prim is not None else 2
+            trc = opt_trc if opt_trc is not None else 2
+            mtx = opt_mtx if opt_mtx is not None else 2
+            r1 = (sps.vsig_start, sps.vsig_start + 1,
+                  '1' + '{:03b}'.format(fmt) + '{:d}'.format(full) + '1' +
+                  '{:08b}{:08b}{:08b}'.format(prim, trc, mtx))
+
+    # ---- chroma_loc_info block ----
+    r2 = None
+    if want_chroma:
+        repl = '1' + ue_bits(opt_chroma) + ue_bits(opt_chroma)
+        if sps.chroma_present:
+            r2 = (sps.chroma_start, sps.chroma_end, repl)
+        else:
+            r2 = (sps.chroma_start, sps.chroma_start + 1, repl)
+
+    new_bits = bits
+    # apply from the rightmost region to the leftmost
+    if r2 is not None:
+        s, e, repl = r2
+        new_bits = new_bits[:s] + repl + new_bits[e:]
+    if r1 is not None:
+        s, e, repl = r1
+        new_bits = new_bits[:s] + repl + new_bits[e:]
+
+    new_bits = fix_rbsp_trailing(new_bits)
+    return header + rbsp_to_ebsp(bytes_from_bits(new_bits))
+
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+EPILOG = """\
+examples:
+  nvhsp.py in.hevc out.hevc -colorprim bt2020 -transfer smpte-st-2084 -colormatrix bt2020nc \\
+      -full_range tv -chromaloc 2 -videoformat unspec \\
+      -maxcll 1000,300 \\
+      -masterdisplay "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)"
+
+  nvhsp.py in.hevc -maxcll 1000,300               # patch in place (no outfile needed)
+  nvhsp.py in.hevc out.hevc -masterdisplay "..."  # only SEI mastering display
+
+How to convert MediaInfo values to -masterdisplay syntax:
+  MediaInfo prints primaries in normalized 0..1 coordinates, e.g.:
+    R: x=0.6800 y=0.3200  G: x=0.2650 y=0.6900  B: x=0.1500 y=0.0600
+    White point: x=0.3127 y=0.3290
+    min: 0.0050 cd/m2, max: 4000.0 cd/m2
+  Multiply x/y by 50000 and round to integers (ST 2086 uses 0.00002 steps):
+    R(34000,16000) G(13250,34500) B(7500,3000) WP(15635,16450)
+  Luminance is in 0.0001 cd/m2: max nits * 10000 (4000 -> 40000000),
+  min = 0.0050 * 10000 = 50. Full string (G,B,R,WP order as HEVC expects):
+    "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(40000000,50)"
+
+Notes:
+  - nvhsp does not re-encode video: only NAL units are rewritten.
+  - VUI fields are spliced into SPS; existing SEI MDCV/CLL messages are removed
+    and new ones are inserted right before the first VCL slice.
+  - VUI patching requires an existing VUI block (NVENC and x265 write it).
+"""
+
+parser = argparse.ArgumentParser(
+    description='Creates a new HEVC raw stream with HDR10 metadata (VUI + SEI), without re-encoding.',
+    epilog=EPILOG,
+    formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument('infile', help='source raw HEVC stream (Annex B, .h265/.hevc)')
+parser.add_argument('outfile', nargs='?', default=None,
+                    help='destination file (optional: if omitted, infile is patched in place)')
+parser.add_argument('-colorprim', help='Colour primaries (VUI). Default: keep existing',
+                    choices=[x for x in PRIM_LIST if x != 'reserved'], default=None)
+parser.add_argument('-transfer', help='Transfer characteristics (VUI). Default: keep existing',
+                    choices=[x for x in TRC_LIST if x != 'reserved'], default=None)
+parser.add_argument('-colormatrix', help='Colour matrix (VUI). Default: keep existing',
+                    choices=[x for x in MTX_LIST if x != 'reserved'], default=None)
+parser.add_argument('-chromaloc', help='Chroma sample location (0..5; UHD BD requires 2)',
+                    choices=list(range(6)), type=int, default=None)
+parser.add_argument('-maxcll', help='MaxCLL and MaxFALL in nits. Syntax: "1000,300"', type=str)
+parser.add_argument('-videoformat', help='Video format (VUI). Default: keep existing',
+                    choices=VID_FMT_LIST, default=None)
+parser.add_argument('-full_range', help='tv or full range (VUI). Default: keep existing',
+                    choices=RANGE_LIST, default=None)
+parser.add_argument('-masterdisplay', type=str,
+                    help='Mastering display SEI data, e.g. '
+                         '"G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)" '
+                         '(see examples below for MediaInfo conversion)')
+
+
+def parse_maxcll(s):
+    if not s:
+        return None
+    nums = re.findall(r'\d+', s)
+    if len(nums) != 2:
+        raise SystemExit('Error: -maxcll expects two numbers "MaxCLL,MaxFALL" in nits, e.g. "1000,300"')
+    vals = [int(x) for x in nums]
+    for v in vals:
+        if not 0 <= v <= 65535:
+            raise SystemExit('Error: -maxcll value out of range (0..65535): %d' % v)
+    return vals
+
+
+def parse_masterdisplay(s):
+    if not s:
+        return None
+    nums = re.findall(r'\d+', s)
+    if len(nums) != 10:
+        raise SystemExit('Error: -masterdisplay expects 10 numbers, e.g. '
+                         '"G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)"')
+    vals = [int(x) for x in nums]
+    for v in vals[:8]:
+        if not 0 <= v <= 65535:
+            raise SystemExit('Error: -masterdisplay primaries/white point value out of range (0..65535)')
+    for v in vals[8:10]:
+        if not 0 <= v <= 4294967295:
+            raise SystemExit('Error: -masterdisplay luminance value out of range (0..4294967295)')
+    return vals
+
+
+def main(argv=None):
+    args = parser.parse_args(argv)
+
+    if not os.path.exists(args.infile):
+        raise SystemExit('Error: input file not found: ' + args.infile)
+
+    maxcll = parse_maxcll(args.maxcll)
+    masterdisplay = parse_masterdisplay(args.masterdisplay)
+
+    inplace = args.outfile is None
+    if not inplace and os.path.exists(args.outfile) and os.path.samefile(args.infile, args.outfile):
+        inplace = True
+    tmpname = None
+    if inplace:
+        tmpfd, tmpname = tempfile.mkstemp(prefix='nvhsp_', suffix='.hevc',
+                                          dir=os.path.dirname(os.path.abspath(args.infile)))
+        os.close(tmpfd)
+        outfile = tmpname
+    else:
+        outfile = args.outfile
+
+    print('Parsing the infile: ' + args.infile)
+    if inplace:
+        print('Outfile not set: patching in place (temporary file + atomic replace)')
+
+    have_vui_opt = any(v is not None for v in (args.colorprim, args.transfer, args.colormatrix,
+                                               args.chromaloc, args.videoformat, args.full_range))
+    seimsg = []
+    if maxcll:
+        seimsg.append((SEI_CONTENT_LIGHT_LEVEL, make_cll_payload(maxcll[0], maxcll[1])))
+    if masterdisplay:
+        seimsg.append((SEI_MASTERING_DISPLAY, make_mdcv_payload(masterdisplay)))
+
+    n_sps = n_sei_removed = 0
+    sei_inserted = False
+
+    try:
+        with open(args.infile, 'rb') as fin, open(outfile, 'wb') as fout:
+            for sc, nal in iter_nals(fin):
+                if sc is None:
+                    fout.write(nal)
+                    continue
+                nt = nal_type(nal)
+                if nt == NAL_SPS:
+                    n_sps += 1
+                    if have_vui_opt:
+                        try:
+                            nal = patch_sps(nal, args)
+                        except RuntimeError as e:
+                            raise SystemExit('Error: ' + str(e))
+                elif nt == NAL_SEI_PREFIX and (maxcll or masterdisplay):
+                    rbsp = ebsp_to_rbsp(nal[2:])
+                    msgs = parse_sei_messages(rbsp)
+                    kept = []
+                    for ptype, payload in msgs:
+                        if ptype == SEI_CONTENT_LIGHT_LEVEL and maxcll:
+                            n_sei_removed += 1
+                            continue
+                        if ptype == SEI_MASTERING_DISPLAY and masterdisplay:
+                            n_sei_removed += 1
+                            continue
+                        kept.append((ptype, payload))
+                    if not kept:
+                        continue  # drop SEI NAL that became empty
+                    if len(kept) != len(msgs):
+                        nal = build_sei_nal(kept)
+                elif nt is not None and nt <= 31:
+                    # first VCL NAL: insert our SEI right before it
+                    if seimsg and not sei_inserted:
+                        fout.write(b'\x00\x00\x00\x01' + build_sei_nal(seimsg))
+                        sei_inserted = True
+                fout.write(sc)
+                fout.write(nal)
+    except BaseException:
+        if inplace and tmpname and os.path.exists(tmpname):
+            os.remove(tmpname)
+        raise
+
+    if n_sps == 0:
+        print('Warning: no SPS NAL unit found in file; is it a raw HEVC (Annex B) stream?')
+
+    if inplace:
+        os.replace(tmpname, args.infile)
+        print('Done! Patched in place: ' + args.infile)
+    else:
+        print('Done! File ' + args.outfile + ' created.')
+    if have_vui_opt:
+        print('VUI patched in %d SPS NAL unit(s).' % n_sps)
+    if seimsg:
+        print('SEI: removed %d old message(s), inserted %d new.'
+              % (n_sei_removed, len(seimsg) if sei_inserted else 0))
+        if not sei_inserted:
+            print('Warning: no VCL NAL unit found, SEI was not inserted!')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

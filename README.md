@@ -1,50 +1,90 @@
-# NVHSP. (aka NVENC HEVC Stream Patcher)
-# Add missing HDR metadata (VUI and SEI)
-The python script and Windows command line tool for adding/altering basic HDR metadata (SEI and SPS VUI) to raw HEVC streams from NVENC encoder.
-**This app not re-encode video! So works very fast.**
+# NVHSP — NVENC HEVC Stream Patcher
 
-This could be handy if you want to add following flags (metadata) to HEVC streams from NVENC encoders (nVidia SDK currently does not support adding of this data to HEVC streams):
-  - color primaries (for example, bt2020)
-  - transfer characteristics (for example, SMPTE ST 2084)
-  - color matrix (for example, bt2020nc)
-  - chroma bit location
-  - video format (PAL, NTSC, COMPONENT, e.t.c)
-  - signal range flag (Full (0-255) or TV(16-235))
-  - SMPTE 2086 metadata (needed to be UHD BD Compliant)
-    - MaxCLL (in nits)
-    - MaxFall (in nits)
-    - Mastering display data (in format `G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)`) 
+> **Status: archived.** This repository is read-only and no longer maintained.
+> Kept as-is for reference. Modern alternatives:
+> - VUI colour description: FFmpeg bitstream filter `hevc_metadata`
+>   (`-bsf:v hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9`);
+> - Editing existing SEI MDCV/CLL: [quietvoid/hevc_hdr_editor](https://github.com/quietvoid/hevc_hdr_editor);
+> - FFmpeg 9.x with the HDR SEI patch (trac #7756) once merged can do both.
+> nvhsp is still useful to **insert** static HDR10 SEI (Mastering Display + MaxCLL/MaxFALL)
+> into raw NVENC streams without re-encoding. Prepared for archival with Hermes Agent.
 
-As this tool accepts parameters thru command line, you may use this as middleware tool in you batch encoding/convert chains.
+Python 3 script for adding/altering basic HDR10 metadata (SPS VUI and SEI) in raw HEVC (H.265)
+Annex B streams from NVENC (Rigaya's NVencC, ffmpeg `hevc_nvenc`, etc.).
+**This app does not re-encode video, so it works very fast.**
 
-Written on python 3.5-3.6
+HDR10 metadata lives in non-VCL NAL units, so it can be changed losslessly:
 
-Prerequisities (for now):
-  - VC 2015 redist to run binary (if you download standalone exe - nvhsp.zip)
-  - if you download nhvsp_w_runtimes.zip all needed runtimes already included
-  
-How to use:
-  - First you need raw HEVC (H265) stream file created with NVENC encoder (Rigaya's NVencC or ffmpeg's hevc_nvenc). if you have already muxed you video to mp4,mkv, unmux and extract raw h.265 stream (for example with "FFMPEG -i infile.mp4 -c:v copy -an outfile.h265"). That will prepare source file.
-  - launch cmd in folder and type `nvhsp.exe infile [-params] outfile`
-    - you may also type `nvhsp.exe -h` to get help on params and values
-    - param names and values are close to thouse that x265 has
-  - Hit "Enter"
-  - That's all! nvhsp creates new raw HEVC stream with applied metadata flags and values.
-  - Mux the outfile .h265 stream to MP4 or MKV with FFMPEG or whatever
-  
-Script usage:
-  - you may also use the py script (for geeks)
-  - prerequisities for this
-    - python 3.5-3.6 installed (checked only on these) 
-    - bitstring module installed (pip install bitstring)
+- VUI colour description (SPS): colour primaries (`-colorprim`), transfer characteristics
+  (`-transfer`), colour matrix (`-colormatrix`), chroma sample location (`-chromaloc`),
+  video format (`-videoformat`), full/TV range (`-full_range`);
+- SEI `mastering_display_colour_volume` (SMPTE ST 2086): `-masterdisplay "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)"`;
+- SEI `content_light_level_info`: `-maxcll 1000,300` (MaxCLL, MaxFALL in nits).
 
-NOTE: This may not work well with HEVC streams made by x265 (x265 lib) with *REPEATING* NAL and SEI units! Output stream most probably could be corrupted!
+Existing MDCV/CLL SEI messages are removed and the new ones are inserted right before the first
+VCL slice (after VPS/SPS/PPS). Other SEI messages and all video data are copied untouched.
 
-###History behind this app:
-In my work and research I need to create HDR10 compatible HEVC files. I used x265 codec for this to encode with HDR10 metadata. But encoding 4K HEVC videos is slow. So I hoped to speedup process using nVidia GTX10x0 GPUs with it's brilliant hardware HEVC 10 bit encoding support. But reality (at this moment) is that no any encoder using NVENC support writing HDR10 metadata into HEVC streams. So you have nice HDR graded deep color video encoded, but your TV or player have no idea that this is HDR video and you have **to turn on** HDR mode on TV or app **manually**. Not user friendly, right?
-As HDR10 metadata is stored in NON-VCL NAL units (i.e. not part of encoded picture data), it can be altered without touching the picture data in video stream. I.e. no need to re-encode video to put HDR signaling flags. 
-As result this app was created to help content creators make HDR videos (for preview purposes, for example) quicker and easier. 
+## Requirements
 
-**This script is based on figgis's h265 parser script  (https://gist.github.com/figgis/fd509a02d4b1aa89f6ef)**
+- Python 3.8+ — **only the standard library**, no third-party packages (`bitstring` is no longer needed)
+- FFmpeg is handy for preparing the input and muxing the result (not strictly required at runtime)
 
-**CC0 License. I.e. you may use code or binaries as you like** 
+## Installation
+
+Nothing to install: download/copy `nvhsp.py` and run it, or build an exe if you like:
+
+```bash
+pyinstaller --onefile nvhsp.py
+```
+
+(The old `nvhsp.zip` / `nvhsp_w_runtimes.zip` prebuilt 2017 binaries were removed from the repo.)
+
+## Usage
+
+1. Extract a raw HEVC stream from your NVENC-encoded file (or take the raw .h265 output directly):
+
+   ```bash
+   ffmpeg -i infile.mp4 -c:v copy -an outfile.h265
+   ```
+
+2. Patch it (infile + optional outfile; if outfile is omitted the file is patched in place
+   atomically via temporary file):
+
+   ```bash
+   python nvhsp.py infile.hevc outfile.hevc -colorprim bt2020 -transfer smpte-st-2084 \
+       -colormatrix bt2020nc -full_range tv -chromaloc 2 -videoformat unspec \
+       -maxcll 1000,300 \
+       -masterdisplay "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)"
+   ```
+
+3. Mux the result back:
+
+   ```bash
+   ffmpeg -i outfile.hevc -c copy outfile_hdr.mkv
+   ```
+
+Run `python nvhsp.py -h` for all options, examples and a MediaInfo → `-masterdisplay` conversion
+cheat sheet. Only the specified fields are changed; everything else stays as it was in the stream.
+
+## Notes / limitations
+
+- VUI patching requires the stream to have a VUI block (NVENC and x265 always write one).
+- Unsupported SPS features abort with a clear error instead of producing a corrupt file
+  (SPS parsing covers PTL with sub-layers, scaling lists, short/long-term RPS, PCM, etc.).
+- Tested with ffmpeg/git `hevc_nvenc` (Main 10) and `libx265` streams, verified with `ffprobe`
+  and full decode.
+- VUI fields can also be set later with FFmpeg (`-bsf:v hevc_metadata`), see top of README.
+
+## History behind this app
+
+In my work and research I needed to create HDR10 compatible HEVC files. I used x265 to encode with
+HDR10 metadata, but encoding 4K HEVC videos is slow. GPU NVENC had brilliant hardware 10-bit HEVC
+support, but at that moment no encoder using NVENC could write HDR10 metadata into the stream:
+you had a nicely graded HDR picture that no TV/player recognised as HDR. As HDR metadata is stored
+in non-VCL NAL units, it can be altered without touching picture data — hence this tool.
+
+Based on figgis's h265 parser script (https://gist.github.com/figgis/fd509a02d4b1aa89f6ef).
+
+## License
+
+This is free and unencumbered software released into the public domain — see [LICENSE](LICENSE) (Unlicense).

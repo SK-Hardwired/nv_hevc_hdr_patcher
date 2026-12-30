@@ -1,0 +1,2 @@
+# NVHSP has no third-party dependencies: Python 3.8+ standard library only.
+# FFmpeg is optional, used only outside the script for demux/mux.
